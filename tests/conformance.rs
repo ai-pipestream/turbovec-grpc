@@ -7,7 +7,7 @@
 
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
-use turbovec::TurboQuantIndex;
+use turbovec::{SearchOptions, TurboQuantIndex};
 use turbovec_grpc::proto::coordinator_client::CoordinatorClient;
 use turbovec_grpc::proto::turbo_vec_client::TurboVecClient;
 use turbovec_grpc::proto::{
@@ -17,11 +17,27 @@ use turbovec_grpc::proto::{
 use turbovec_grpc::{CoordinatorService, IndexStore, NodeTable, ShardConfig, TurboVecService};
 
 const DIM: usize = 64;
-const BIT_WIDTH: usize = 4;
-const ROWS: usize = 257;
-const K: usize = 17;
+const SMALL_ROWS: usize = 257;
+const SMALL_K: usize = 17;
+/// Exceeds `turbovec`'s 32,768-row bit-plane threshold so hosts with plane
+/// kernels exercise both exact `SearchOptions::with_exhaustive(true)` on nodes
+/// and multi-bit `StreamSearch` slicing on the coordinator.
+const PLANES_CONFORMANCE_ROWS: usize = 32_773;
+const PLANES_CONFORMANCE_K: usize = 100;
+const ADD_FRAME_ROWS: usize = 4_096;
 
 type Ranking = Vec<(u32, u64)>;
+
+/// Parameters for one end-to-end conformance scenario across direct `turbovec`,
+/// a single gRPC node, a one-shard coordinator, and a split coordinator.
+struct ConformanceSpec<'a> {
+    bit_width: usize,
+    rows: usize,
+    k: usize,
+    query_count: usize,
+    split_first_rows: usize,
+    allowlist: &'a [u64],
+}
 
 struct Lcg(u32);
 
@@ -81,9 +97,9 @@ async fn start_coordinator(table: NodeTable) -> CoordinatorClient<Channel> {
     CoordinatorClient::new(connect(&format!("http://{address}")).await)
 }
 
-fn fit_pair() -> (Vec<f32>, Vec<f32>) {
+fn fit_pair(bit_width: usize) -> (Vec<f32>, Vec<f32>) {
     let sample = Lcg(7).vectors(turbovec::MIN_CALIBRATION_ROWS.max(512));
-    let mut fitted = TurboQuantIndex::new(DIM, BIT_WIDTH).unwrap();
+    let mut fitted = TurboQuantIndex::new(DIM, bit_width).unwrap();
     fitted.calibrate_2d(&sample, DIM).unwrap();
     (
         fitted.tqplus_shift().to_vec(),
@@ -92,6 +108,7 @@ fn fit_pair() -> (Vec<f32>, Vec<f32>) {
 }
 
 fn direct_rankings(
+    spec: &ConformanceSpec<'_>,
     corpus: &[f32],
     queries: &[f32],
     pair: &(Vec<f32>, Vec<f32>),
@@ -99,7 +116,7 @@ fn direct_rankings(
 ) -> Vec<Ranking> {
     let mut index = TurboQuantIndex::from_parts(
         Some(DIM),
-        BIT_WIDTH,
+        spec.bit_width,
         0,
         Vec::new(),
         Vec::new(),
@@ -109,16 +126,17 @@ fn direct_rankings(
     .unwrap();
     index.add(corpus);
     let mask = (!allowlist.is_empty()).then(|| {
-        let mut mask = vec![false; ROWS];
+        let mut mask = vec![false; spec.rows];
         for &slot in allowlist {
             mask[slot as usize] = true;
         }
         mask
     });
-    let results = match &mask {
-        Some(mask) => index.search_with_mask(queries, K, Some(mask)),
-        None => index.search(queries, K),
-    };
+    let mut options = SearchOptions::new().with_exhaustive(true);
+    if let Some(mask) = mask.as_deref() {
+        options = options.with_mask(mask);
+    }
+    let results = index.search_with_options(queries, spec.k, options);
     (0..results.nq)
         .map(|query| {
             results
@@ -135,13 +153,14 @@ async fn node_rankings(
     client: &mut TurboVecClient<Channel>,
     index_id: &str,
     queries: &[f32],
+    k: usize,
     allowlist: &[u64],
 ) -> Vec<Ranking> {
     client
         .search(SearchRequest {
             index_id: index_id.to_string(),
             queries: queries.to_vec(),
-            k: K as u32,
+            k: k as u32,
             allowlist: allowlist.to_vec(),
         })
         .await
@@ -163,11 +182,12 @@ async fn node_rankings(
 async fn collection_rankings(
     client: &mut CoordinatorClient<Channel>,
     queries: &[f32],
+    k: usize,
 ) -> Vec<Ranking> {
     client
         .search(CollectionSearchRequest {
             queries: queries.to_vec(),
-            k: K as u32,
+            k: k as u32,
             ..Default::default()
         })
         .await
@@ -204,21 +224,18 @@ fn assert_equivalent(expected: &[Ranking], actual: &[Ranking], surface: &str) {
     }
 }
 
-#[tokio::test]
-async fn local_node_and_sharded_coordinator_share_one_search_contract() {
-    let corpus = Lcg(99).vectors(ROWS);
-    let queries = Lcg(4_242).vectors(5);
-    let pair = fit_pair();
-    let expected = direct_rankings(&corpus, &queries, &pair, &[]);
-    let allowlist = vec![1, 3, 8, 13, 21, 34, 55, 89, 144, 233];
-    let expected_filtered = direct_rankings(&corpus, &queries, &pair, &allowlist);
+async fn assert_surface_conformance(spec: &ConformanceSpec<'_>) {
+    let corpus = Lcg(99).vectors(spec.rows);
+    let queries = Lcg(4_242).vectors(spec.query_count);
+    let pair = fit_pair(spec.bit_width);
+    let expected = direct_rankings(spec, &corpus, &queries, &pair, &[]);
 
     let nodes = [start_node().await, start_node().await];
     let mut node = node_client(&nodes[0]).await;
     let index_id = node
         .create_index(CreateIndexRequest {
             dim: DIM as u32,
-            bit_width: BIT_WIDTH as u32,
+            bit_width: spec.bit_width as u32,
             kind: IndexKind::Positional as i32,
             lazy: false,
         })
@@ -228,37 +245,42 @@ async fn local_node_and_sharded_coordinator_share_one_search_contract() {
         .index_id;
     node.set_calibration(SetCalibrationRequest {
         index_id: index_id.clone(),
-        tqplus_shift: pair.0,
-        tqplus_scale: pair.1,
+        tqplus_shift: pair.0.clone(),
+        tqplus_scale: pair.1.clone(),
     })
     .await
     .unwrap();
-    node.add(tokio_stream::iter([AddRequest {
-        index_id: index_id.clone(),
-        dim: DIM as u32,
-        vectors: corpus,
-        ids: Vec::new(),
-        ..Default::default()
-    }]))
-    .await
-    .unwrap();
+    let frames: Vec<AddRequest> = corpus
+        .chunks(ADD_FRAME_ROWS * DIM)
+        .map(|chunk| AddRequest {
+            index_id: index_id.clone(),
+            dim: DIM as u32,
+            vectors: chunk.to_vec(),
+            ids: Vec::new(),
+            ..Default::default()
+        })
+        .collect();
+    node.add(tokio_stream::iter(frames)).await.unwrap();
 
     assert_equivalent(
         &expected,
-        &node_rankings(&mut node, &index_id, &queries, &[]).await,
+        &node_rankings(&mut node, &index_id, &queries, spec.k, &[]).await,
         "one gRPC node",
     );
-    assert_equivalent(
-        &expected_filtered,
-        &node_rankings(&mut node, &index_id, &queries, &allowlist).await,
-        "one gRPC node with an allowlist",
-    );
+    if !spec.allowlist.is_empty() {
+        let expected_filtered = direct_rankings(spec, &corpus, &queries, &pair, spec.allowlist);
+        assert_equivalent(
+            &expected_filtered,
+            &node_rankings(&mut node, &index_id, &queries, spec.k, spec.allowlist).await,
+            "one gRPC node with an allowlist",
+        );
+    }
 
     let table = NodeTable::new(vec![ShardConfig::with_index(&nodes[0], &index_id)]);
     let mut coordinator = start_coordinator(table).await;
     assert_equivalent(
         &expected,
-        &collection_rankings(&mut coordinator, &queries).await,
+        &collection_rankings(&mut coordinator, &queries, spec.k).await,
         "one-shard coordinator",
     );
 
@@ -269,13 +291,45 @@ async fn local_node_and_sharded_coordinator_share_one_search_contract() {
                 index_id,
             }),
             targets: nodes.to_vec(),
-            row_counts: vec![103, (ROWS - 103) as u64],
+            row_counts: vec![
+                spec.split_first_rows as u64,
+                (spec.rows - spec.split_first_rows) as u64,
+            ],
         })
         .await
         .unwrap();
     assert_equivalent(
         &expected,
-        &collection_rankings(&mut coordinator, &queries).await,
+        &collection_rankings(&mut coordinator, &queries, spec.k).await,
         "two-shard coordinator",
     );
+}
+
+#[tokio::test]
+async fn local_node_and_sharded_coordinator_share_one_search_contract() {
+    assert_surface_conformance(&ConformanceSpec {
+        bit_width: 4,
+        rows: SMALL_ROWS,
+        k: SMALL_K,
+        query_count: 5,
+        split_first_rows: 103,
+        allowlist: &[1, 3, 8, 13, 21, 34, 55, 89, 144, 233],
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn planes_threshold_node_and_coordinator_share_exact_contract() {
+    let allowlist: Vec<u64> = (0..200).map(|step| step * 163).collect();
+    for bit_width in [4, 2] {
+        assert_surface_conformance(&ConformanceSpec {
+            bit_width,
+            rows: PLANES_CONFORMANCE_ROWS,
+            k: PLANES_CONFORMANCE_K,
+            query_count: 3,
+            split_first_rows: 16_500,
+            allowlist: &allowlist,
+        })
+        .await;
+    }
 }

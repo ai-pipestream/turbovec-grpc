@@ -562,10 +562,12 @@ fn search_prepared(
     }
     match index {
         Index::Positional(inner) => {
-            let results = match filter {
-                Filter::Mask(mask) => inner.search_with_mask(queries, k, Some(mask)),
-                _ => inner.search(queries, k),
-            };
+            // Match coordinator StreamSearch (`ExhaustiveQuantized`) on bit-plane caches.
+            let mut options = SearchOptions::new().with_exhaustive(true);
+            if let Filter::Mask(mask) = filter {
+                options = options.with_mask(mask);
+            }
+            let results = inner.search_with_options(queries, k, options);
             (0..results.nq)
                 .map(|qi| {
                     let slots: Vec<u64> = results
