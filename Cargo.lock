@@ -503,7 +503,7 @@ dependencies = [
  "hdf5-metno-types",
  "lazy_static",
  "libc",
- "ndarray 0.16.1",
+ "ndarray",
  "paste",
 ]
 
@@ -568,9 +568,9 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hidefix"
-version = "0.12.0"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcfa685cc93058f716122cf1c1a0940bdddf6da6d90ed02ba887f0031fa50ac0"
+checksum = "bbfbc404f507fcf8395a3d0ef00f0a445d82375069fb5e62722f31980c1c0a73"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -584,10 +584,8 @@ dependencies = [
  "itertools 0.13.0",
  "libc",
  "libdeflater",
- "log",
  "lru",
- "ndarray 0.15.6",
- "ndarray 0.16.1",
+ "ndarray",
  "netcdf",
  "rayon",
  "serde",
@@ -934,20 +932,6 @@ dependencies = [
 
 [[package]]
 name = "ndarray"
-version = "0.15.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adb12d4e967ec485a5f71c6311fe28158e9d6f4bc4a447b474184d0f91a8fa32"
-dependencies = [
- "matrixmultiply",
- "num-complex",
- "num-integer",
- "num-traits",
- "rawpointer",
- "rayon",
-]
-
-[[package]]
-name = "ndarray"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "882ed72dce9365842bf196bdeedf5055305f11fc8c03dee7bb0194a6cad34841"
@@ -970,7 +954,7 @@ checksum = "3edbd8b8e273c08e42ec7cc255cb907a16f78db0833b8ad3b6457168d90f3a39"
 dependencies = [
  "bitflags",
  "libc",
- "ndarray 0.16.1",
+ "ndarray",
  "netcdf-sys",
  "semver",
 ]
