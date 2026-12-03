@@ -47,7 +47,7 @@ services:
       - node3-data:/var/lib/turbovec
 
   setup:
-    image: python:3.12-slim
+    image: python:3.15-slim
     depends_on:
       - node1
     environment:
@@ -81,7 +81,7 @@ services:
       - setup-data:/setup
 
   loader:
-    image: python:3.12-slim
+    image: python:3.15-slim
     profiles: ["demo"]
     depends_on:
       - node1
