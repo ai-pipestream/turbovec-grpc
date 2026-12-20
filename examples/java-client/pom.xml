@@ -17,7 +17,7 @@
     <maven.compiler.release>17</maven.compiler.release>
     <grpc.version>1.86.0</grpc.version>
     <protobuf.version>4.37.1</protobuf.version>
-    <jackson.version>2.22.4</jackson.version>
+    <jackson.version>2.23.1</jackson.version>
     <!-- Default demo; override with -Dexec.mainClass=demo.WireFidelityDemo. -->
     <exec.mainClass>demo.TurboVecDemo</exec.mainClass>
   </properties>
